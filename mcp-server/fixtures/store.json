@@ -1,0 +1,22 @@
+{
+  "settings": {
+    "myNames": "我,张三",
+    "vipContacts": "",
+    "keywords": "方案,排期,评审,上线,需求,定稿,确认,修改,进度,预算,文案,活动,项目,文档,PPT,会议,汇报,交付",
+    "ignoreWords": "打卡,早安",
+    "sensitiveWords": "",
+    "ctxBefore": 0,
+    "ctxAfter": 0,
+    "enableDesensitize": false,
+    "onlyCaptureMyOwnLines": false
+  },
+  "messages": [
+    {"batchId": "b1", "sourceGroup": "产品评审群", "sender": "赵六", "msgTime": "2026-12-21 09:00", "content": "早安打卡", "contentHash": "h1"},
+    {"batchId": "b1", "sourceGroup": "产品评审群", "sender": "我", "msgTime": "2026-12-22 10:00", "content": "资料库下载方案已定稿，下午评审", "contentHash": "h2"},
+    {"batchId": "b1", "sourceGroup": "产品评审群", "sender": "李四", "msgTime": "2026-12-22 10:05", "content": "好的，排期排到周四", "contentHash": "h3"},
+    {"batchId": "b2", "sourceGroup": "客户端研发群", "sender": "赵六", "msgTime": "2026-12-23 15:00", "content": "归档目录项目文档按年分放", "contentHash": "h4"},
+    {"batchId": "b2", "sourceGroup": "客户端研发群", "sender": "我", "msgTime": "2026-12-23 16:00", "content": "周报 MCP 只读服务验证一下", "contentHash": "h5"}
+  ],
+  "latestReport": "",
+  "excludedGroups": []
+}

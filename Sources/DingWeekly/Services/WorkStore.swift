@@ -31,6 +31,10 @@ var apiKeyConfigured: Bool = false
 @ObservationIgnored private let ai: CloudAIService
 @ObservationIgnored private let schedule: ScheduleManager
 @ObservationIgnored private let storeURL: URL
+@ObservationIgnored private var extractionTask: Task<Void, Never>? = nil
+@ObservationIgnored private var lastBackupAt: Date = .distantPast
+@ObservationIgnored private var archivePollTask: Task<Void, Never>? = nil
+@ObservationIgnored private var lastArchiveSignature: String = ""
 
 init() {
 let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -57,6 +61,8 @@ self.persist()
 })
 schedule.requestNotificationPermission()
 reloadArchives()
+lastArchiveSignature = archiveSignature()
+startArchivePolling()
 }
 
 // MARK: - 持久化
@@ -66,17 +72,51 @@ let payload = PersistedPayload(
 settings: settings, messages: messages,
 latestReport: latestReport, excludedGroups: excludedGroups
 )
-guard let data = try? JSONEncoder().encode(payload) else { return }
-try? data.write(to: storeURL, options: .atomic)
+do {
+let data = try JSONEncoder().encode(payload)
+// 备份节流：每 5 分钟最多保留一份 .bak，避免低配机器上每次写盘都翻倍 I/O
+if FileManager.default.fileExists(atPath: storeURL.path),
+Date().timeIntervalSince(lastBackupAt) > 300 {
+let backupURL = storeURL.appendingPathExtension("bak")
+try? FileManager.default.removeItem(at: backupURL)
+try? FileManager.default.copyItem(at: storeURL, to: backupURL)
+lastBackupAt = Date()
+}
+try data.write(to: storeURL, options: .atomic)
+} catch {
+lastError = "状态保存失败：\(error.localizedDescription)"
+}
 }
 
-private func restore() {
-guard let data = try? Data(contentsOf: storeURL),
-let payload = try? JSONDecoder().decode(PersistedPayload.self, from: data) else { return }
+private func applyPayload(_ payload: PersistedPayload) {
 settings = payload.settings
 messages = payload.messages
 latestReport = payload.latestReport
 excludedGroups = payload.excludedGroups
+}
+
+private func restore() {
+let backupURL = storeURL.appendingPathExtension("bak")
+if let data = try? Data(contentsOf: storeURL) {
+if let payload = try? JSONDecoder().decode(PersistedPayload.self, from: data) {
+applyPayload(payload)
+return
+}
+// 主文件损坏：隔离现场，再尝试从 .bak 恢复
+let corruptURL = storeURL.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
+try? FileManager.default.moveItem(at: storeURL, to: corruptURL)
+if let bak = try? Data(contentsOf: backupURL), let payload = try? JSONDecoder().decode(PersistedPayload.self, from: bak) {
+applyPayload(payload)
+lastError = "store.json 损坏，已隔离并自动从备份恢复"
+} else {
+lastError = "store.json 损坏且无可用备份，已隔离为 \(corruptURL.lastPathComponent)"
+}
+return
+}
+// 主文件不存在但存在备份时尝试恢复
+if let bak = try? Data(contentsOf: backupURL), let payload = try? JSONDecoder().decode(PersistedPayload.self, from: bak) {
+applyPayload(payload)
+}
 }
 
 private func bindServices() {
@@ -109,24 +149,31 @@ let snapshot = settings
 let window = DateDividerParser.effectiveWindow(settings: snapshot)
 statusText = "正在自动巡检钉钉最近会话…"
 schedule.startCaffeinate()
-Task {
-do {
-let count = try await crawler.runFullAutoExtraction(settings: snapshot, window: window)
-statusText = "自动采集完成，共 \(count) 条消息"
-schedule.notifyCompletion(title: "钉钉周报采集完成", body: "本次共采集 \(count) 条消息，可打开工作台生成周报。")
-persist()
-} catch {
-lastError = error.localizedDescription
-statusText = "采集失败：\(error.localizedDescription)"
-schedule.notifyCompletion(title: "钉钉周报采集失败", body: error.localizedDescription)
+extractionTask = Task { @MainActor [weak self] in
+guard let self else { return }
+defer {
+self.isOCRunning = false
+self.schedule.stopCaffeinate()
+self.extractionTask = nil
 }
-isOCRunning = false
-schedule.stopCaffeinate()
+do {
+let count = try await self.crawler.runFullAutoExtraction(settings: snapshot, window: window)
+self.statusText = "自动采集完成，共 \(count) 条消息"
+self.schedule.notifyCompletion(title: "钉钉周报采集完成", body: "本次共采集 \(count) 条消息，可打开工作台生成周报。")
+self.persist()
+} catch is CancellationError {
+self.statusText = "已取消采集"
+} catch {
+self.lastError = error.localizedDescription
+self.statusText = "采集失败：\(error.localizedDescription)"
+self.schedule.notifyCompletion(title: "钉钉周报采集失败", body: error.localizedDescription)
+}
 }
 }
 
 func stopExtraction() {
 crawler.cancel()
+extractionTask?.cancel()
 statusText = "正在停止…"
 }
 
@@ -190,6 +237,21 @@ let fmt = DateFormatter()
 fmt.dateFormat = "yyyy-MM-dd"
 let rangeText = "\(fmt.string(from: window.start)) ~ \(fmt.string(from: Calendar.current.date(byAdding: .day, value: -1, to: window.end) ?? window.start))"
 do {
+if !apiKeyConfigured {
+// 无云端 API Key：不调用任何第三方模型，仅归档素材骨架，正文交给 WorkBuddy（MCP）撰写
+let placeholder = "> ⏳ 周报正文待生成：当前未配置云端 API Key。\n> 可让 WorkBuddy 通过 dingweekly MCP 读取本周素材（list_pending）并写回正文（save_report）。"
+latestReport = placeholder
+if settings.enableAutoArchive {
+latestArchivedFileURL = try ArchiveService.saveWeeklyReport(
+report: placeholder, messages: messages, settings: settings, window: window
+)
+reloadArchives()
+}
+statusText = "素材已归档，等待 WorkBuddy 撰写正文"
+persist()
+isGenerating = false
+return
+}
 let text = try await ai.generateWeeklyReport(
 messages: evaluated, settings: settings, style: reportStyle, dateRange: rangeText
 )
@@ -215,6 +277,12 @@ isGenerating = true
 lastError = nil
 statusText = "正在生成\(scope.rawValue)…"
 do {
+if !apiKeyConfigured {
+retrospectiveText = "> ⏳ 复盘待生成：当前未配置云端 API Key。\n> 可让 WorkBuddy 通过 dingweekly MCP 的 get_range 读取所选周次的归档，生成复盘后再用 save_report 写回对应周报。"
+statusText = "复盘需由 WorkBuddy 生成（未配置 API Key）"
+isGenerating = false
+return
+}
 retrospectiveText = try await ai.generateRetrospective(
 weekFiles: archivedWeeks, scope: scope, settings: settings
 )
@@ -227,6 +295,48 @@ isGenerating = false
 }
 
 func reloadArchives() { archivedWeeks = ArchiveService.loadArchivedWeeks(settings: settings) }
+
+/// 归档目录指纹：文件数 + 最新修改时间（只读元数据，成本极低）
+private func archiveSignature() -> String {
+let root = ArchiveService.archiveRoot(settings: settings)
+guard let en = FileManager.default.enumerator(
+at: root, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
+) else { return "0|0" }
+var count = 0
+var latest: TimeInterval = 0
+for case let url as URL in en where url.pathExtension.lowercased() == "md" {
+count += 1
+if let d = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970, d > latest {
+latest = d
+}
+}
+return "\(count)|\(latest)"
+}
+
+private func startArchivePolling() {
+archivePollTask?.cancel()
+archivePollTask = Task { @MainActor [weak self] in
+while !Task.isCancelled {
+try? await Task.sleep(nanoseconds: 4_000_000_000)
+guard let self else { return }
+self.refreshArchivesIfChanged()
+}
+}
+}
+
+/// 归档被外部改动（例如 WorkBuddy 通过 MCP 写回周报正文）后，自动刷新列表并同步工作台正文
+func refreshArchivesIfChanged() {
+let sig = archiveSignature()
+guard sig != lastArchiveSignature else { return }
+lastArchiveSignature = sig
+reloadArchives()
+guard let url = latestArchivedFileURL?.standardizedFileURL,
+let week = archivedWeeks.first(where: { $0.fileURL.standardizedFileURL == url }) else { return }
+if week.reportBodyOnly != latestReport {
+latestReport = week.reportBodyOnly
+statusText = "已同步外部写入的周报正文"
+}
+}
 
 func saveEditedReport(_ body: String, to fileURL: URL) {
 do {

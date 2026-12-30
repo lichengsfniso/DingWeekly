@@ -109,7 +109,9 @@ guard let scWindow = await findDingTalkSCWindow() else { return 0 }
 VisionOCRService.shared.resetDeduplication()
 let maxPages = max(1, settings.defaultMaxPages)
 var collected = 0
-let startMouse = CGEvent(source: nil)?.location ?? .zero
+var seenHashes = Set<String>()
+var unchangedPages = 0
+let startMouse = CGEvent(source: nil)?.location
 
 let windowFrame = scWindow.frame
 let ratio = CGFloat(min(0.45, max(0.12, settings.chatPaneWidthRatio)))
@@ -128,9 +130,9 @@ let currentLayout = currentApp.map { self.layout(for: $0, settings: settings) }
 
 for page in 1...maxPages {
 if cancelled { break }
-// 鼠标急停保护：用户移动鼠标超过 120px 即中止，避免抢光标
-let nowMouse = CGEvent(source: nil)?.location ?? .zero
-if hypot(nowMouse.x - startMouse.x, nowMouse.y - startMouse.y) > 120 {
+// 鼠标急停保护：用户移动鼠标超过 120px 即中止，避免抢光标（取不到事件源时不误判）
+if let startMouse, let nowMouse = CGEvent(source: nil)?.location,
+hypot(nowMouse.x - startMouse.x, nowMouse.y - startMouse.y) > 120 {
 await MainActor.run {
 self.onProgress?(CrawlerProgress(
 sessionIndex: sessionIndex, sessionTotal: sessionTotal, groupName: group,
@@ -169,8 +171,15 @@ sender: item.sender, msgTime: item.msgTime, content: item.content
 )
 }
 if !messages.isEmpty {
+let newCount = messages.reduce(0) { $0 + (seenHashes.insert($1.contentHash).inserted ? 1 : 0) }
+if newCount > 0 {
 collected += messages.count
+unchangedPages = 0
 await MainActor.run { self.onMessages?(messages, group) }
+} else {
+// 本屏解析出的消息全部是本会话已见过的（滚轮没生效/到顶回弹），累计熔断计数
+unchangedPages += 1
+}
 }
 await MainActor.run {
 self.onProgress?(CrawlerProgress(
@@ -179,6 +188,15 @@ page: page, messageCount: collected, stoppedReason: nil
 ))
 }
 if result.hitLowerBoundary || result.items.isEmpty { break }
+if unchangedPages >= 3 {
+await MainActor.run {
+self.onProgress?(CrawlerProgress(
+sessionIndex: sessionIndex, sessionTotal: sessionTotal, groupName: group,
+page: page, messageCount: collected, stoppedReason: "连续 \(unchangedPages) 屏无新增内容，已提前结束"
+))
+}
+break
+}
 scrollDingTalkChat(direction: settings.defaultDirection, in: windowFrame)
 try await Task.sleep(nanoseconds: 300_000_000)
 } catch {

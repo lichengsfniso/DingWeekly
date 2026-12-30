@@ -110,10 +110,17 @@ if used + cost > maxChars { continue }
 kept.insert(idx)
 used += cost
 }
+// 全是超长消息时至少保留得分最高的一条（截断后放行），避免整份素材被丢弃
+if kept.isEmpty, let top = ranked.first?.offset {
+kept.insert(top)
+}
 let body = lines.enumerated()
 .filter { kept.contains($0.offset) }
 .sorted { $0.offset < $1.offset }
-.map(\.element)
+.map { item -> String in
+if item.element.count > maxChars { return String(item.element.prefix(maxChars)) + "…" }
+return item.element
+}
 .joined(separator: "\n")
 return body + "\n\n（注：本期聊天素材较多，已按相关性优先保留 \(kept.count)/\(lines.count) 条，其余省略。）"
 }
@@ -200,17 +207,19 @@ let error: ErrorBody?
 struct ErrorBody: Decodable { let message: String? }
 }
 
+/// 把用户填的 Base URL 归一化为 chat/completions 端点（兼容只填到 /v1 的习惯）
+private func resolveChatEndpoint(_ raw: String) -> URL? {
+let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+guard !trimmed.isEmpty else { return nil }
+if trimmed.hasSuffix("/chat/completions") { return URL(string: trimmed) }
+return URL(string: trimmed + "/chat/completions")
+}
+
 private func chat(system: String, user: String, settings: AppSettings) async throws -> String {
 guard let apiKey = loadAPIKey(), !apiKey.isEmpty else { throw CloudAIServiceError.missingAPIKey }
 let endpoint = settings.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
 guard !endpoint.isEmpty else { throw CloudAIServiceError.emptyEndpoint }
-guard let url = URL(string: endpoint) else { throw CloudAIServiceError.requestFailed("接口地址格式不正确") }
-
-var request = URLRequest(url: url)
-request.httpMethod = "POST"
-request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-request.timeoutInterval = 120
+guard let url = resolveChatEndpoint(endpoint) else { throw CloudAIServiceError.requestFailed("接口地址格式不正确") }
 let body = ChatRequest(
 model: settings.apiModel,
 messages: [
@@ -219,18 +228,44 @@ messages: [
 ],
 temperature: 0.3
 )
-request.httpBody = try JSONEncoder().encode(body)
+let encoded = try JSONEncoder().encode(body)
+let retryableStatus: Set<Int> = [429, 500, 502, 503, 504]
+var lastTransient: Error?
 
+for attempt in 0...2 {
+try Task.checkCancellation()
+var request = URLRequest(url: url)
+request.httpMethod = "POST"
+request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+request.timeoutInterval = 120
+request.httpBody = encoded
+do {
 let (data, response) = try await URLSession.shared.data(for: request)
 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
 let detail = (try? JSONDecoder().decode(APIErrorResponse.self, from: data))?.error?.message
 ?? String(data: data, encoding: .utf8)?.prefix(300).description ?? "HTTP \(http.statusCode)"
-throw CloudAIServiceError.requestFailed("HTTP \(http.statusCode)：\(detail)")
+let error = CloudAIServiceError.requestFailed("HTTP \(http.statusCode)：\(detail)")
+if retryableStatus.contains(http.statusCode), attempt < 2 {
+lastTransient = error
+try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+continue
+}
+throw error
 }
 let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
 guard let content = decoded.choices.first?.message.content, !content.isEmpty else {
 throw CloudAIServiceError.emptyContent
 }
 return content.trimmingCharacters(in: .whitespacesAndNewlines)
+} catch let e as URLError where attempt < 2 && [.timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed].contains(e.code) {
+lastTransient = e
+try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+} catch is CancellationError {
+throw CancellationError()
+}
+}
+if let lastTransient { throw CloudAIServiceError.requestFailed("重试 3 次仍失败：\(lastTransient.localizedDescription)") }
+throw CloudAIServiceError.requestFailed("请求失败")
 }
 }

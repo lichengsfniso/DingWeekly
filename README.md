@@ -52,3 +52,25 @@ macOS 14+ 原生 SwiftUI 应用（**启动台 / Dock 可见，中文名「钉钉
 ## 当前状态
 
 本工程已按 PRD 补齐 M1~M9 的全部实现源码；**尚未在真实 macOS 机器上执行 `swift build -c release` 与实机 OCR 校准**。第一次在 Mac 上打包时如遇编译或 SDK 差异，请把 `build_dmg.sh` 输出的报错行交给 Coding Agent 修复。
+
+## 无 API Key 模式：由 AI 助手通过本机 MCP 撰写周报
+
+不配置任何云端模型 API Key 也能出周报：DingWeekly 只负责采集、筛选与归档，周报正文交给连接本机 MCP 的 AI 助手（如 WorkBuddy / Claude Code / Cursor）撰写。
+
+- **MCP 服务**：见 [`mcp-server/README.md`](mcp-server/README.md)（`dingweekly-mcp`，Swift 编写、零第三方依赖，stdio 协议）。
+  - 工具：`list_weeks` / `get_week` / `search_archive` / `get_range` / `list_pending` / `save_report`
+  - `list_pending` 读取素材库 `~/Library/Application Support/DingWeekly/store.json` 并套用与 App 相同的相关性规则；
+  - `save_report` 把正文写回归档（保留 YAML frontmatter 与聊天附录、自动 `.md.bak` 备份，归档不存在时新建）。
+- **App 行为**：未配置 API Key 时点「生成周报」不再报错，而是把本周素材归档为骨架（正文为占位提示 + 完整聊天附录），状态栏提示等待外部撰写；归档目录每 4 秒轮询一次，外部写回后自动刷新列表与工作台正文。
+- 配置示例（`~/.workbuddy/mcp.json` 或 `~/.claude.json`）：
+  ```json
+  "dingweekly": {
+    "command": "/绝对路径/mcp-server/.build/release/dingweekly-mcp",
+    "args": [],
+    "timeout": 60000
+  }
+  ```
+- **文档**：
+  - `docs/DingWeekly_GitHub可借鉴功能调研.md` —— GitHub 公开项目可借鉴/可替换功能调研
+  - `docs/DingWeekly_架构蓝图与优质资源.md` —— 架构重写蓝图与已核实的优质 Swift 资源清单
+  - `docs/Gemini代码审查与优化建议.md` —— 两轮代码审查结论与已合入改动
