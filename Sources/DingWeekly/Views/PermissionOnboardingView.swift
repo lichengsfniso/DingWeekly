@@ -59,7 +59,7 @@ NSApp.terminate(nil)
 struct PermissionOnboardingView: View {
 @ObservedObject var permissions: PermissionMonitor
 @Binding var isPresented: Bool
-@State private var hasAnnounced = false
+@MyState private var hasAnnounced = false
 
 private let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
@@ -218,7 +218,7 @@ RoundedRectangle(cornerRadius: 10, style: .continuous)
 struct RootWorkspaceView: View {
 @Bindable var store: WorkStore
 @StateObject private var permissions = PermissionMonitor()
-@State private var showOnboarding = false
+@MyState private var showOnboarding = false
 
 var body: some View {
 MainWorkspaceView(store: store)

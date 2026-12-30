@@ -6,9 +6,9 @@ struct MarkdownReportView: View {
 let report: String
 var onEditAndSave: ((String) -> Void)? = nil
 var fileURL: URL? = nil
-@State private var showSource = false
-@State private var editable = ""
-@State private var copied = false
+@MyState private var showSource = false
+@MyState private var editable = ""
+@MyState private var copied = false
 
 var body: some View {
 VStack(alignment: .leading, spacing: 10) {

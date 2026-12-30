@@ -3,9 +3,9 @@ import AppKit
 
 struct RetrospectiveView: View {
 @Bindable var store: WorkStore
-@State private var selectedFiles: Set<URL> = []
-@State private var scope: RetrospectiveScope = .monthly
-@State private var quickFilter: String = "全部"
+@MyState private var selectedFiles: Set<URL> = []
+@MyState private var scope: RetrospectiveScope = .monthly
+@MyState private var quickFilter: String = "全部"
 
 private let filters: [(String, (ArchivedWeekFile) -> Bool)] = [
 ("全部", { _ in true }),

@@ -26,7 +26,7 @@ var lastError: String? = nil
 var apiKeyConfigured: Bool = false
 
 // 所有非 UI 服务实例标记 @ObservationIgnored 并在 init() 中初始化，禁止 @Observable 中使用 lazy var
-@ObservationIgnored private let clipboardWatcher: ClipboardWatcher
+@ObservationIgnored private var clipboardWatcher: ClipboardWatcher? = nil
 @ObservationIgnored private let crawler: DingTalkAutoCrawler
 @ObservationIgnored private let ai: CloudAIService
 @ObservationIgnored private let schedule: ScheduleManager
@@ -38,15 +38,16 @@ let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .u
 let dir = support.appendingPathComponent("DingWeekly", isDirectory: true)
 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 self.storeURL = dir.appendingPathComponent("store.json")
-self.clipboardWatcher = ClipboardWatcher { [weak self] in self?.settings ?? AppSettings() }
 self.crawler = DingTalkAutoCrawler.shared
 self.ai = CloudAIService.shared
 self.schedule = ScheduleManager.shared
 
+
 restore()
 apiKeyConfigured = !(ai.loadAPIKey() ?? "").isEmpty
 bindServices()
-clipboardWatcher.start()
+self.clipboardWatcher = ClipboardWatcher { [weak self] in self?.settings ?? AppSettings() }
+self.clipboardWatcher?.start()
 schedule.start(settingsProvider: { [weak self] in self?.settings ?? AppSettings() }, onTrigger: { [weak self] in
 self?.runFullAutoExtraction()
 }, onScheduledRun: { [weak self] key in
@@ -79,7 +80,7 @@ excludedGroups = payload.excludedGroups
 }
 
 private func bindServices() {
-clipboardWatcher.onCapturedText = { [weak self] text in
+clipboardWatcher?.onCapturedText = { [weak self] text in
 Task { @MainActor in self?.ingestPlainText(text) }
 }
 crawler.onMessages = { [weak self] newMessages, group in

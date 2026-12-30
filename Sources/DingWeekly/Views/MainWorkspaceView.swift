@@ -3,9 +3,9 @@ import AppKit
 
 struct MainWorkspaceView: View {
 @Bindable var store: WorkStore
-@State private var selectedTab = 0
-@State private var searchText = ""
-@State private var selectedGroup: String? = nil
+@MyState private var selectedTab = 0
+@MyState private var searchText = ""
+@MyState private var selectedGroup: String? = nil
 
 var body: some View {
 VStack(spacing: 0) {

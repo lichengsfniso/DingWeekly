@@ -16,7 +16,7 @@ false
 @main
 struct DingWeeklyApp: App {
 @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-@State private var store = WorkStore()
+@MyState private var store = WorkStore()
 var body: some Scene {
 // 1. 顶部菜单栏快捷入口（macOS 14 兼容图标 doc.text）
 MenuBarExtra(

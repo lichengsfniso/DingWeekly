@@ -3,8 +3,8 @@ import AppKit
 
 struct SettingsView: View {
 @Bindable var store: WorkStore
-@State private var apiKeyInput = ""
-@State private var selectedTab = 0
+@MyState private var apiKeyInput = ""
+@MyState private var selectedTab = 0
 
 var body: some View {
 TabView(selection: $selectedTab) {

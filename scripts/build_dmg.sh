@@ -19,7 +19,7 @@ fi
 cd "$PROJECT_DIR"
 echo ""
 echo "[1/5] 正在编译 Release 版本 (swift build -c release)..."
-if ! swift build -c release >"$BUILD_LOG" 2>&1; then
+if ! swift build -c release --disable-sandbox >"$BUILD_LOG" 2>&1; then
 echo ""
 echo "[编译失败] 关键报错信息如下："
 echo "------------------------------------------"
@@ -28,7 +28,7 @@ echo "------------------------------------------"
 echo "完整日志保存在: $BUILD_LOG"
 exit 1
 fi
-BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN_DIR="$(swift build -c release --disable-sandbox --show-bin-path)"
 BIN_PATH="$BIN_DIR/$APP_NAME"
 if [ ! -f "$BIN_PATH" ]; then
 echo "[错误] 未找到编译产物: $BIN_PATH"
