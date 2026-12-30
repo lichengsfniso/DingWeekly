@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleDevelopmentRegion</key>
+<string>zh-Hans</string>
+<key>CFBundleDisplayName</key>
+<string>钉钉周报</string>
+<key>CFBundleExecutable</key>
+<string>DingWeekly</string>
+<key>CFBundleIconFile</key>
+<string>AppIcon</string>
+<key>CFBundleIconName</key>
+<string>AppIcon</string>
+<key>CFBundleIdentifier</key>
+<string>com.dingweekly.app</string>
+<key>CFBundleInfoDictionaryVersion</key>
+<string>6.0</string>
+<key>CFBundleName</key>
+<string>DingWeekly</string>
+<key>CFBundlePackageType</key>
+<string>APPL</string>
+<key>CFBundleShortVersionString</key>
+<string>1.0.0</string>
+<key>CFBundleVersion</key>
+<string>1</string>
+<key>LSMinimumSystemVersion</key>
+<string>14.0</string>
+<key>LSApplicationCategoryType</key>
+<string>public.app-category.productivity</string>
+<key>LSUIElement</key>
+<false/>
+<key>NSHighResolutionCapable</key>
+<true/>
+<key>NSPrincipalClass</key>
+<string>NSApplication</string>
+<key>NSScreenCaptureUsageDescription</key>
+<string>DingWeekly 需要屏幕录制权限以在本地离线识别钉钉聊天窗口文字，截图仅在内存中处理，不会落盘或上传。</string>
+<key>NSAccessibilityUsageDescription</key>
+<string>DingWeekly 需要辅助功能权限以自动切换钉钉会话并平滑滚动聊天记录。</string>
+<key>NSAppleEventsUsageDescription</key>
+<string>DingWeekly 需要唤醒钉钉客户端以执行自动提取任务。</string>
+</dict>
+</plist>

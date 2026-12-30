@@ -1,0 +1,47 @@
+name: Build DingWeekly DMG
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore binary app icon
+        run: |
+          if [ ! -f Assets/AppIcon.png ]; then
+            base64 -D -i Assets/AppIcon.png.b64 -o Assets/AppIcon.png
+          fi
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Build app and DMG
+        run: bash scripts/build_dmg.sh
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DingWeekly-dmg
+          path: dist/DingWeekly.dmg
+          if-no-files-found: error
+
+      - name: Publish downloadable release asset
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: DingWeekly build #${{ github.run_number }}
+          body: Auto-built DMG from commit ${{ github.sha }}
+          files: dist/DingWeekly.dmg
+          fail_on_unmatched_files: false

@@ -1,0 +1,236 @@
+import Foundation
+import Security
+
+enum KeychainError: LocalizedError {
+case saveFailed(OSStatus)
+case loadFailed(OSStatus)
+case deleteFailed(OSStatus)
+var errorDescription: String? {
+switch self {
+case .saveFailed(let s): return "Keychain 保存失败: \(s)"
+case .loadFailed(let s): return "Keychain 读取失败: \(s)"
+case .deleteFailed(let s): return "Keychain 删除失败: \(s)"
+}
+}
+}
+
+enum CloudAIServiceError: LocalizedError {
+case missingAPIKey
+case emptyEndpoint
+case requestFailed(String)
+case emptyContent
+var errorDescription: String? {
+switch self {
+case .missingAPIKey: return "尚未填写 API Key，请在「设置 → 云端 AI」中填入并保存。"
+case .emptyEndpoint: return "自定义接口地址不能为空。"
+case .requestFailed(let msg): return "云端 AI 请求失败：\(msg)"
+case .emptyContent: return "云端 AI 返回了空内容。"
+}
+}
+}
+
+/// M6：云端 AI 总结引擎 + Keychain 凭据管理 + 上传前脱敏
+final class CloudAIService {
+static let shared = CloudAIService()
+private let keychainService = "com.dingweekly.apikey"
+private let keychainAccount = "default"
+
+// MARK: - Keychain
+
+func saveAPIKey(_ key: String) throws {
+let data = Data(key.utf8)
+let query: [String: Any] = [
+kSecClass as String: kSecClassGenericPassword,
+kSecAttrService as String: keychainService,
+kSecAttrAccount as String: keychainAccount,
+]
+SecItemDelete(query as CFDictionary)
+var add = query
+add[kSecValueData as String] = data
+add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+let status = SecItemAdd(add as CFDictionary, nil)
+guard status == errSecSuccess else { throw KeychainError.saveFailed(status) }
+}
+
+func loadAPIKey() -> String? {
+let query: [String: Any] = [
+kSecClass as String: kSecClassGenericPassword,
+kSecAttrService as String: keychainService,
+kSecAttrAccount as String: keychainAccount,
+kSecReturnData as String: true,
+kSecMatchLimit as String: kSecMatchLimitOne,
+]
+var item: CFTypeRef?
+let status = SecItemCopyMatching(query as CFDictionary, &item)
+guard status == errSecSuccess, let data = item as? Data else { return nil }
+return String(data: data, encoding: .utf8)
+}
+
+func deleteAPIKey() {
+let query: [String: Any] = [
+kSecClass as String: kSecClassGenericPassword,
+kSecAttrService as String: keychainService,
+kSecAttrAccount as String: keychainAccount,
+]
+_ = SecItemDelete(query as CFDictionary)
+}
+
+// MARK: - 脱敏
+
+func desensitize(_ text: String, settings: AppSettings) -> String {
+guard settings.enableDesensitize else { return text }
+var output = text
+let phoneRegex = try? NSRegularExpression(pattern: #"(?<!\d)1[3-9]\d{9}(?!\d)"#)
+let emailRegex = try? NSRegularExpression(pattern: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#)
+output = replaceMatches(in: output, regex: phoneRegex, with: "[手机号]")
+output = replaceMatches(in: output, regex: emailRegex, with: "[邮箱]")
+let words = MessageEvaluator.splitList(settings.sensitiveWords)
+for word in words where !word.isEmpty {
+output = output.replacingOccurrences(of: word, with: "[已脱敏]")
+}
+return output
+}
+
+/// 控制发送给模型的聊天记录体积：超长时优先保留得分高的消息，再恢复原始时间顺序
+private func buildTranscript(lines: [String], scores: [Int]) -> String {
+let maxChars = 18000
+let total = lines.reduce(0) { $0 + $1.count + 1 }
+guard total > maxChars, lines.count == scores.count else {
+return lines.joined(separator: "\n")
+}
+let ranked = scores.enumerated().sorted { lhs, rhs in
+if lhs.element != rhs.element { return lhs.element > rhs.element }
+return lhs.offset < rhs.offset
+}
+var kept = Set<Int>()
+var used = 0
+for (idx, _) in ranked {
+let cost = lines[idx].count + 1
+if used + cost > maxChars { continue }
+kept.insert(idx)
+used += cost
+}
+let body = lines.enumerated()
+.filter { kept.contains($0.offset) }
+.sorted { $0.offset < $1.offset }
+.map(\.element)
+.joined(separator: "\n")
+return body + "\n\n（注：本期聊天素材较多，已按相关性优先保留 \(kept.count)/\(lines.count) 条，其余省略。）"
+}
+
+private func replaceMatches(in text: String, regex: NSRegularExpression?, with replacement: String) -> String {
+guard let regex else { return text }
+let ns = text as NSString
+return regex.stringByReplacingMatches(
+in: text, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: replacement
+)
+}
+
+// MARK: - 周报与复盘
+
+func generateWeeklyReport(
+messages: [EvaluatedMessage],
+settings: AppSettings,
+style: ReportStyle,
+dateRange: String
+) async throws -> String {
+let relevant = messages.filter(\.isRelevant)
+guard !relevant.isEmpty else { return "所选时间范围内没有可生成周报的相关消息。" }
+let myNameList = MessageEvaluator.splitList(settings.myNames)
+let myNames = myNameList.joined(separator: "、")
+let lines = relevant.map { item in
+let m = item.message
+let owner = (!myNameList.isEmpty && myNameList.contains(where: { m.sender.contains($0) })) ? "【我】" : ""
+return "[\(m.sourceGroup)] \(owner)\(m.sender) \(m.msgTime)：\(m.content)"
+}
+// 防止素材过多超出模型上下文：优先保留高分消息，再按原始时间顺序输出
+let rawTranscript = buildTranscript(lines: lines, scores: relevant.map(\.score))
+let payload = desensitize(rawTranscript, settings: settings)
+let system = """
+你是一名严谨的中文周报撰写助手。请仅根据提供的钉钉聊天记录片段撰写周报，不要编造未出现的事实。
+\(style.promptGuidance)
+要求：
+1. 以「我」的视角归因：只把明确由「【我】」发出、认领或负责的事项写成个人完成/推进项；他人事项仅在协同或依赖时提及。
+2. 同一件事跨多条消息要合并，写出「动作 + 结果/当前状态」，不要复制聊天原文或记流水账。
+3. 信息不足时不要硬凑，可写「未见明确记录」。
+4. 输出纯 Markdown，包含：本周完成、推进中、下周计划、风险与阻塞四个板块。
+"""
+let user = "时间范围：\(dateRange)\n我的姓名：\(myNames.isEmpty ? "未设置" : myNames)\n\n聊天记录：\n\(payload)"
+return try await chat(system: system, user: user, settings: settings)
+}
+
+func generateRetrospective(
+weekFiles: [ArchivedWeekFile],
+scope: RetrospectiveScope,
+settings: AppSettings
+) async throws -> String {
+guard !weekFiles.isEmpty else { return "没有找到可复盘的归档周报。" }
+let body = weekFiles.map { file in
+"### \(file.dateRange)（\(file.weekKey)）\n\(file.reportBodyOnly)"
+}.joined(separator: "\n\n")
+let payload = desensitize(body, settings: settings)
+let system = """
+你是一名资深的中文工作总结与复盘撰写助手。请基于以下多周周报正文，按项目主线合并归纳，禁止按周记流水账，禁止编造事实。
+\(scope.promptTemplate)
+输出纯 Markdown。
+"""
+return try await chat(system: system, user: payload, settings: settings)
+}
+
+// MARK: - OpenAI 兼容协议
+
+private struct ChatRequest: Encodable {
+let model: String
+let messages: [ChatMessagePayload]
+let temperature: Double
+struct ChatMessagePayload: Encodable {
+let role: String
+let content: String
+}
+}
+
+private struct ChatResponse: Decodable {
+let choices: [Choice]
+struct Choice: Decodable { let message: ResponseMessage }
+struct ResponseMessage: Decodable { let content: String? }
+}
+
+private struct APIErrorResponse: Decodable {
+let error: ErrorBody?
+struct ErrorBody: Decodable { let message: String? }
+}
+
+private func chat(system: String, user: String, settings: AppSettings) async throws -> String {
+guard let apiKey = loadAPIKey(), !apiKey.isEmpty else { throw CloudAIServiceError.missingAPIKey }
+let endpoint = settings.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !endpoint.isEmpty else { throw CloudAIServiceError.emptyEndpoint }
+guard let url = URL(string: endpoint) else { throw CloudAIServiceError.requestFailed("接口地址格式不正确") }
+
+var request = URLRequest(url: url)
+request.httpMethod = "POST"
+request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+request.timeoutInterval = 120
+let body = ChatRequest(
+model: settings.apiModel,
+messages: [
+.init(role: "system", content: system),
+.init(role: "user", content: user),
+],
+temperature: 0.3
+)
+request.httpBody = try JSONEncoder().encode(body)
+
+let (data, response) = try await URLSession.shared.data(for: request)
+if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+let detail = (try? JSONDecoder().decode(APIErrorResponse.self, from: data))?.error?.message
+?? String(data: data, encoding: .utf8)?.prefix(300).description ?? "HTTP \(http.statusCode)"
+throw CloudAIServiceError.requestFailed("HTTP \(http.statusCode)：\(detail)")
+}
+let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
+guard let content = decoded.choices.first?.message.content, !content.isEmpty else {
+throw CloudAIServiceError.emptyContent
+}
+return content.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+}
