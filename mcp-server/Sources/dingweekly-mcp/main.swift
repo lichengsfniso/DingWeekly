@@ -1,4 +1,5 @@
 import Foundation
+import DingWeeklyCore
 
 // MARK: - 归档模型
 
@@ -314,102 +315,11 @@ func storePath() -> URL {
         .appendingPathComponent("Library/Application Support/DingWeekly/store.json")
 }
 
-struct StoreData {
-    let settings: [String: Any]
-    let messages: [[String: Any]]
-    let excludedGroups: [String]
-}
-
-func loadStore() -> StoreData? {
-    guard let data = try? Data(contentsOf: storePath()),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    return StoreData(
-        settings: (obj["settings"] as? [String: Any]) ?? [:],
-        messages: (obj["messages"] as? [[String: Any]]) ?? [],
-        excludedGroups: (obj["excludedGroups"] as? [String]) ?? []
-    )
-}
-
-func settingString(_ s: [String: Any], _ key: String) -> String { (s[key] as? String) ?? "" }
-func settingInt(_ s: [String: Any], _ key: String, default def: Int) -> Int {
-    if let v = s[key] as? Int { return v }
-    if let v = s[key] as? Double { return Int(v) }
-    return def
-}
-func settingBool(_ s: [String: Any], _ key: String, default def: Bool) -> Bool { (s[key] as? Bool) ?? def }
-
-func splitList(_ raw: String) -> [String] {
-    raw.components(separatedBy: CharacterSet(charactersIn: ",，\n;；"))
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-}
-
-func manualOverrideValue(_ msg: [String: Any]) -> Bool? {
-    if let v = msg["manualOverride"] as? Bool { return v }
-    if let n = msg["manualOverride"] as? NSNumber { return n.boolValue }
-    return nil
-}
-
-func desensitize(_ text: String, settings: [String: Any]) -> String {
-    guard settingBool(settings, "enableDesensitize", default: false) else { return text }
-    var out = text
-    for (pattern, replacement) in [
-        (#"(?<!\d)1[3-9]\d{9}(?!\d)"#, "[手机号]"),
-        (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "[邮箱]"),
-    ] {
-        if let re = try? NSRegularExpression(pattern: pattern) {
-            out = re.stringByReplacingMatches(in: out, options: [], range: NSRange(location: 0, length: (out as NSString).length), withTemplate: replacement)
-        }
-    }
-    for w in splitList(settingString(settings, "sensitiveWords")) where !w.isEmpty {
-        out = out.replacingOccurrences(of: w, with: "[已脱敏]")
-    }
-    return out
-}
-
-/// 与 App 内 MessageEvaluator.evaluate 相同的打分与上下文扩展规则
-func evaluatePending(_ store: StoreData) -> [(msg: [String: Any], relevant: Bool, score: Int)] {
-    let s = store.settings
-    let keywords = splitList(settingString(s, "keywords"))
-    let ignoreWords = splitList(settingString(s, "ignoreWords"))
-    let vips = splitList(settingString(s, "vipContacts"))
-    let myNames = splitList(settingString(s, "myNames"))
-    let onlyMine = settingBool(s, "onlyCaptureMyOwnLines", default: false)
-    let excluded = Set(store.excludedGroups)
-
-    var rows: [(msg: [String: Any], relevant: Bool, score: Int)] = store.messages.map { msg in
-        if let over = manualOverrideValue(msg) { return (msg, over, over ? 100 : -100) }
-        let group = (msg["sourceGroup"] as? String) ?? ""
-        if excluded.contains(group) { return (msg, false, -100) }
-        let sender = (msg["sender"] as? String) ?? ""
-        let content = (msg["content"] as? String) ?? ""
-        var score = 0
-        if !myNames.isEmpty, myNames.contains(where: { sender.contains($0) }) { score += 40 }
-        if !vips.isEmpty, vips.contains(where: { sender.contains($0) }) { score += 20 }
-        if keywords.contains(where: { content.contains($0) }) { score += 25 }
-        if ignoreWords.contains(where: { content.contains($0) }) { score -= 45 }
-        if content.count < 3 { score -= 10 }
-        if onlyMine, !myNames.contains(where: { sender.contains($0) }) { score -= 100 }
-        return (msg, score >= 20, score)
-    }
-
-    let before = settingInt(s, "ctxBefore", default: 2)
-    let after = settingInt(s, "ctxAfter", default: 3)
-    if before > 0 || after > 0 {
-        var flags = rows.map(\.relevant)
-        for (idx, row) in rows.enumerated() where row.relevant {
-            let lo = Swift.max(0, idx - before)
-            let hi = Swift.min(rows.count - 1, idx + after)
-            for j in lo...hi {
-                if manualOverrideValue(rows[j].msg) == false { continue }
-                let g = (rows[j].msg["sourceGroup"] as? String) ?? ""
-                if excluded.contains(g) { continue }
-                flags[j] = true
-            }
-        }
-        for i in rows.indices { rows[i].relevant = flags[i] }
-    }
-    return rows
+/// 素材库读取：直接复用 App 的 PersistedPayload 模型（DingWeeklyCore），
+/// 打分 / 脱敏也共用同一份实现，避免 App 与 MCP 两套规则漂移。
+func loadStore() -> PersistedPayload? {
+    guard let data = try? Data(contentsOf: storePath()) else { return nil }
+    return try? JSONDecoder().decode(PersistedPayload.self, from: data)
 }
 
 func toolListPending(_ args: [String: Any]) -> (String, Bool) {
@@ -419,31 +329,30 @@ func toolListPending(_ args: [String: Any]) -> (String, Bool) {
     if store.messages.isEmpty {
         return ("素材库是空的（\(storePath().path)）。请先在 DingWeekly 里采集消息。", false)
     }
+    let settings = store.settings
     let relevantOnly = boolArg(args, "relevant_only", default: true)
     let limit = intArg(args, "limit", default: 200, min: 1, max: 1000)
     let groupFilter = ((args["group"] as? String) ?? "").lowercased()
     let from = (args["from"] as? String)?.trimmingCharacters(in: .whitespaces)
     let to = (args["to"] as? String)?.trimmingCharacters(in: .whitespaces)
-    let myNames = splitList(settingString(store.settings, "myNames"))
-    let doMask = settingBool(store.settings, "enableDesensitize", default: false)
+    let myNames = MessageEvaluator.splitList(settings.myNames)
 
-    let evaluated = evaluatePending(store)
-    var filtered = evaluated.filter { row in
-        let msg = row.msg
-        let group = (msg["sourceGroup"] as? String) ?? ""
-        if !groupFilter.isEmpty, !group.lowercased().contains(groupFilter) { return false }
-        let day = String(((msg["msgTime"] as? String) ?? "").prefix(10))
+    let evaluated = MessageEvaluator.evaluate(store.messages, settings: settings, excludedGroups: store.excludedGroups)
+    var filtered = evaluated.filter { item in
+        let msg = item.message
+        if !groupFilter.isEmpty, !msg.sourceGroup.lowercased().contains(groupFilter) { return false }
+        let day = String(msg.msgTime.prefix(10))
         if let from, !from.isEmpty, !day.isEmpty, day < from { return false }
         if let to, !to.isEmpty, !day.isEmpty, day > to { return false }
-        if relevantOnly, !row.relevant { return false }
+        if relevantOnly, !item.isRelevant { return false }
         return true
     }
-    filtered.sort { ((($0.msg["msgTime"] as? String) ?? "")) < ((($1.msg["msgTime"] as? String) ?? "")) }
+    filtered.sort { $0.message.msgTime < $1.message.msgTime }
 
     let total = evaluated.count
     let hitCount = filtered.count
     var groupCounts: [String: Int] = [:]
-    for row in filtered { groupCounts[((row.msg["sourceGroup"] as? String) ?? ""), default: 0] += 1 }
+    for item in filtered { groupCounts[item.message.sourceGroup, default: 0] += 1 }
     let groupText = groupCounts.sorted { $0.key < $1.key }.map { "\($0.key)(\($0.value))" }.joined(separator: "、")
 
     let shown = Array(filtered.prefix(limit))
@@ -452,17 +361,13 @@ func toolListPending(_ args: [String: Any]) -> (String, Bool) {
     if !groupText.isEmpty { lines.append("涉及群：\(groupText)") }
     if hitCount > shown.count { lines.append("（仅列出前 \(shown.count) 条，可调大 limit 或用 from/to/group 收窄）") }
     lines.append("")
-    for (i, row) in shown.enumerated() {
-        let msg = row.msg
-        let group = (msg["sourceGroup"] as? String) ?? ""
-        let sender = (msg["sender"] as? String) ?? ""
-        let time = (msg["msgTime"] as? String) ?? ""
-        var content = (msg["content"] as? String) ?? ""
-        if doMask { content = desensitize(content, settings: store.settings) }
+    for (i, item) in shown.enumerated() {
+        let msg = item.message
+        var content = TextDesensitizer.desensitize(msg.content, settings: settings)
         content = content.replacingOccurrences(of: "\n", with: " ⏎ ")
-        let owner = (!myNames.isEmpty && myNames.contains(where: { sender.contains($0) })) ? "【我】" : ""
-        let mark = relevantOnly ? "" : (row.relevant ? "✓ " : "· ")
-        lines.append("\(i + 1). \(mark)[\(group)] \(owner)\(sender) \(time)：\(content)")
+        let owner = (!myNames.isEmpty && myNames.contains(where: { msg.sender.contains($0) })) ? "【我】" : ""
+        let mark = relevantOnly ? "" : (item.isRelevant ? "✓ " : "· ")
+        lines.append("\(i + 1). \(mark)[\(msg.sourceGroup)] \(owner)\(msg.sender) \(msg.msgTime)：\(content)")
     }
     return (lines.joined(separator: "\n"), false)
 }
@@ -532,7 +437,7 @@ func toolSaveReport(_ args: [String: Any]) -> (String, Bool) {
         var msg = ["已更新归档：\(fileURL.path)", "正文 \(report.count) 字" + (appendix.isEmpty ? "（原文件无聊天附录）" : "，已保留原聊天附录"), "改写前已备份：\(backupURL.lastPathComponent)"]
         if let s = loadStore() {
             let weekMsgs = s.messages.filter { m in
-                let t = (m["msgTime"] as? String) ?? ""
+                let t = m.msgTime
                 guard t.count >= 10 else { return false }
                 let day = String(t.prefix(10))
                 if let (start, end) = isoWeekRange(year: Int(year) ?? 0, week: week) {
@@ -553,11 +458,11 @@ func toolSaveReport(_ args: [String: Any]) -> (String, Bool) {
     var groups: [String] = []
     if let s = loadStore() {
         let set = Set(s.messages.compactMap { m -> String? in
-            let t = (m["msgTime"] as? String) ?? ""
+            let t = m.msgTime
             guard t.count >= 10 else { return nil }
             let day = String(t.prefix(10))
             guard day >= dayString(range.start), day <= dayString(range.end) else { return nil }
-            return m["sourceGroup"] as? String
+            return m.sourceGroup
         })
         groups = set.sorted()
     }

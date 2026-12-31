@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 
 /// M7 & M8：本地 Markdown 归档、周文件解析与历史复盘扫描

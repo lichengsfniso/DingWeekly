@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import AppKit
 import ApplicationServices
 import Combine

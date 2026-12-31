@@ -51,7 +51,21 @@ macOS 14+ 原生 SwiftUI 应用（**启动台 / Dock 可见，中文名「钉钉
 
 ## 当前状态
 
-本工程已按 PRD 补齐 M1~M9 的全部实现源码；**尚未在真实 macOS 机器上执行 `swift build -c release` 与实机 OCR 校准**。第一次在 Mac 上打包时如遇编译或 SDK 差异，请把 `build_dmg.sh` 输出的报错行交给 Coding Agent 修复。
+M1~M9 实现源码已齐备，并已在 macOS 14 / Swift 5.9（Command Line Tools）实测 `swift build -c release`、打包 DMG 与启动存活；GitHub Actions（`.github/workflows/build-dmg.yml`）每次推送 `main` 自动构建并发布 Release 资产：`https://github.com/lichengsfniso/DingWeekly/releases`（最新 build 见 Releases 页）。
+实机 OCR / AX 坐标校准（「OCR 校准」页的「单帧识别诊断」）仍需按你的钉钉版本微调一次裁切比例。
+
+## 项目结构
+
+```
+Package.swift            # DingWeeklyCore 库 + DingWeekly 可执行目标
+Sources/DingWeeklyCore/  # 纯 Foundation 共享核心：模型、消息相关性打分、脱敏
+Sources/DingWeekly/      # App 壳：SwiftUI + ScreenCaptureKit / Vision / AX 采集
+mcp-server/              # 独立 SPM 包（依赖根目录的 DingWeeklyCore），产物 dingweekly-mcp
+docs/                    # 调研、架构蓝图与代码审查记录
+```
+
+- `DingWeeklyCore` 让 App 与 `mcp-server` 共用同一份 `ChatMessage` / `AppSettings` / `PersistedPayload`、`MessageEvaluator` 打分与 `TextDesensitizer` 脱敏规则，避免两套实现漂移。
+- `mcp-server` 是独立包，构建时通过 `path: ".."` 引用根目录的 `DingWeeklyCore`，因此需保持仓库目录结构完整。
 
 ## 无 API Key 模式：由 AI 助手通过本机 MCP 撰写周报
 
@@ -62,6 +76,7 @@ macOS 14+ 原生 SwiftUI 应用（**启动台 / Dock 可见，中文名「钉钉
   - `list_pending` 读取素材库 `~/Library/Application Support/DingWeekly/store.json` 并套用与 App 相同的相关性规则；
   - `save_report` 把正文写回归档（保留 YAML frontmatter 与聊天附录、自动 `.md.bak` 备份，归档不存在时新建）。
 - **App 行为**：未配置 API Key 时点「生成周报」不再报错，而是把本周素材归档为骨架（正文为占位提示 + 完整聊天附录），状态栏提示等待外部撰写；归档目录每 4 秒轮询一次，外部写回后自动刷新列表与工作台正文。
+- **配置了 API Key 时**：走 OpenAI 兼容接口的 **SSE 流式输出**（`stream: true`），周报/复盘正文逐段刷新到界面；网关忽略 `stream` 参数时自动回退为一次性 JSON 解析；429/5xx 与网络瞬断自动退避重试最多 3 次。
 - 配置示例（`~/.workbuddy/mcp.json` 或 `~/.claude.json`）：
   ```json
   "dingweekly": {

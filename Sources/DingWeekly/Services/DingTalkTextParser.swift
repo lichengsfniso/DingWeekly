@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 import CoreGraphics
 

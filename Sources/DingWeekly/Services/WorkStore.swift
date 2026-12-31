@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 import AppKit
 import Observation
@@ -35,6 +36,9 @@ var apiKeyConfigured: Bool = false
 @ObservationIgnored private var lastBackupAt: Date = .distantPast
 @ObservationIgnored private var archivePollTask: Task<Void, Never>? = nil
 @ObservationIgnored private var lastArchiveSignature: String = ""
+@ObservationIgnored private var streamBuffer: String = ""
+@ObservationIgnored private var lastStreamFlush: Date = .distantPast
+@ObservationIgnored private var streamedAny: Bool = false
 
 init() {
 let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -226,6 +230,20 @@ persist()
 
 // MARK: - AI 与归档
 
+// 流式输出节流：整段补齐的部分先攒着，约 80ms 或遇到换行再推给界面，避免每个 token 都重绘 Markdown
+private func applyStreamDelta(_ delta: String, toReport: Bool) {
+streamBuffer += delta
+streamedAny = true
+if Date().timeIntervalSince(lastStreamFlush) > 0.08 || delta.contains("\n") {
+if toReport {
+latestReport = streamBuffer
+} else {
+retrospectiveText = streamBuffer
+}
+lastStreamFlush = Date()
+}
+}
+
 func generateReport() async {
 guard !isGenerating else { return }
 isGenerating = true
@@ -252,10 +270,16 @@ persist()
 isGenerating = false
 return
 }
+latestReport = ""
+streamBuffer = ""
+streamedAny = false
+lastStreamFlush = .distantPast
 let text = try await ai.generateWeeklyReport(
-messages: evaluated, settings: settings, style: reportStyle, dateRange: rangeText
+messages: evaluated, settings: settings, style: reportStyle, dateRange: rangeText,
+onDelta: { [weak self] delta in self?.applyStreamDelta(delta, toReport: true) }
 )
 latestReport = text
+streamBuffer = ""
 if settings.enableAutoArchive && !text.hasPrefix("所选时间范围内") {
 latestArchivedFileURL = try ArchiveService.saveWeeklyReport(
 report: text, messages: messages, settings: settings, window: window
@@ -265,8 +289,14 @@ reloadArchives()
 statusText = "周报已生成"
 persist()
 } catch {
+if streamedAny {
+lastError = "生成中断：\(error.localizedDescription)"
+statusText = "生成中断，已保留已生成的部分内容"
+} else {
 lastError = error.localizedDescription
 statusText = "生成失败：\(error.localizedDescription)"
+}
+streamBuffer = ""
 }
 isGenerating = false
 }
@@ -283,13 +313,25 @@ statusText = "复盘需由 WorkBuddy 生成（未配置 API Key）"
 isGenerating = false
 return
 }
+retrospectiveText = ""
+streamBuffer = ""
+streamedAny = false
+lastStreamFlush = .distantPast
 retrospectiveText = try await ai.generateRetrospective(
-weekFiles: archivedWeeks, scope: scope, settings: settings
+weekFiles: archivedWeeks, scope: scope, settings: settings,
+onDelta: { [weak self] delta in self?.applyStreamDelta(delta, toReport: false) }
 )
+streamBuffer = ""
 statusText = "\(scope.rawValue)已生成"
 } catch {
+if streamedAny {
+lastError = "复盘中断：\(error.localizedDescription)"
+statusText = "复盘中断，已保留已生成的部分内容"
+} else {
 lastError = error.localizedDescription
 statusText = "复盘失败：\(error.localizedDescription)"
+}
+streamBuffer = ""
 }
 isGenerating = false
 }

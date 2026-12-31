@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 import AppKit
 import ApplicationServices
@@ -16,6 +17,8 @@ let capturedAt: Date = Date()
 }
 
 /// M2：ScreenCaptureKit 纯内存截屏 + Apple Vision 离线中文 OCR
+/// 线程约定：去重窗口 recentHashes / lastDiagnostic 为可变共享状态，统一收口到主 actor
+@MainActor
 final class VisionOCRService {
 static let shared = VisionOCRService()
 

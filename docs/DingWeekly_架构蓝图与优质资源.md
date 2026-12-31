@@ -96,6 +96,12 @@
 
 ## 3. 重构顺序（如果现在动手）
 
+> **进度（2026-12-31）**：
+> - ✅ **P0 抽 `DingWeeklyCore`**：已建 `Sources/DingWeeklyCore` library target（`WorkModels` 全部模型 + `MessageEvaluator` 打分 + `TextDesensitizer` 脱敏）；App 与 `mcp-server` 均改为 `import DingWeeklyCore`，mcp 的 `loadStore` 直接解码 `PersistedPayload`，两套评分/脱敏实现的漂移风险已消除。`ArchiveService` 与 `WeekCalendar` 仍留在 App target 内（依赖 `AppSettings.archiveFolderPath` 等，可后续再抽）。
+> - ✅ **P1 云端 AI**：`CloudAIService` 增加 SSE 流式（`chatStreaming`，逐段 `onDelta` 回调；网关忽略 `stream` 自动回退普通 JSON；429/5xx 与网络瞬断退避重试 3 次；已输出部分后断流不重试、保留前文）；`WorkStore` 以 80ms 节流把增量刷进 `latestReport` / `retrospectiveText`。Pulse 未引入（避免新增依赖）。
+> - ✅ **并发收口**：`DingTalkAutoCrawler` 与 `VisionOCRService` 均标 `@MainActor`，去掉全部 `MainActor.run` 跳板；`layout(for:settings:preferredWindowFrame:)` 优先使用 `SCWindow.frame`，AX 快通道与 OCR 裁切区对齐到同一窗口。
+> - ⏳ 仍待做：GRDB/FTS5 存储、`modelcontextprotocol/swift-sdk`、拆分 `WorkStore`、Swift Testing 用例、`Defaults`/`KeyboardShortcuts`/`Sparkle` 等 P1–P2 项。
+
 | 优先级 | 动作 | 预计工作量 | 收益 |
 |---|---|---|---|
 | **P0** | 抽 `DingWeeklyCore` SPM target：Models + 解析/评分 + ArchiveService + WeekCalendar；App 与 `mcp-server` 都改为 `import DingWeeklyCore` | 半天 | **消灭双份实现**：MCP 侧的评分/归档规则不再与 App 漂移 |

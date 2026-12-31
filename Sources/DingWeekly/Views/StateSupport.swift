@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import SwiftUI
 import Combine
 

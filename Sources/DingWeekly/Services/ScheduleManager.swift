@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 import AppKit
 import ApplicationServices

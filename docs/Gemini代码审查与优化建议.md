@@ -394,3 +394,17 @@ B. 最优先的 3 条优化建议
 验证：App 重建 `DingWeekly.dmg`（1,196,582 字节），`codesign --verify --deep --strict` 通过、`hdiutil verify` checksum VALID、启动后进程存活；用真实默认路径运行 `dingweekly-mcp`：`list_pending` 在无素材库时返回中文提示（isError=true），`list_weeks` 在无归档目录时返回空列表提示，均不崩溃。
 
 仍留待后续：`DingWeeklyCore` 共享模块抽取、爬虫 `@MainActor` 收口、AX 窗口与 SCWindow 对齐、SSE 流式输出。
+
+---
+
+## 七、第三轮落地：三件遗留全部清零（2026-12-31 09:4x）
+
+| 遗留项 | 落地内容 | 验证 |
+|---|---|---|
+| 抽 `DingWeeklyCore` 共享模块 | 新建 `Sources/DingWeeklyCore/`（`WorkModels.swift` 全部模型与 `AppSettings`/`PersistedPayload`、`MessageEvaluator.swift`、`TextDesensitizer.swift`）；`Package.swift` 增加 library target 并让 `DingWeekly` 依赖；App 内原 `Models/WorkModels.swift`、`Services/MessageEvaluator.swift` 删除，18 个源文件改为 `import DingWeeklyCore`；`ChatMessage` 增加容错解码（缺 `id/createdAt/contentHash` 时自动补全，兼容手工构造的 store.json 与 fixtures） | `swift build` 通过；`mcp-server` 的 `PersistedPayload`/`MessageEvaluator.evaluate`/`TextDesensitizer` 直接复用 core，冒烟 24 项断言 ALL PASS |
+| 爬虫并发收口 + 窗口对齐 | `DingTalkAutoCrawler`、`VisionOCRService` 标 `@MainActor`，删除全部 `await MainActor.run { }`；`layout(for:settings:preferredWindowFrame:)` 新增 `preferredWindowFrame` 参数，`captureCurrentSession` 传入 `SCWindow.frame`，AX 快通道的 `chatPaneRect` 与 OCR 裁切区基于同一窗口；无 preferred 时取面积最大的 AX 窗口（新增 `mainAXWindowFrame`），不再取第一个窗口（可能是浮窗/隐藏窗） | 编译通过（`@MainActor` 隔离检查覆盖所有调用点） |
+| 云端 AI SSE 流式 | `CloudAIService.chatStreaming`：`stream: true` + `Accept: text/event-stream`，`URLSession.bytes(for:)` 逐行解析 `data:` 帧（含 `[DONE]`、`error` 帧、`delta.content`/`message.content` 兼容）；网关返回 `application/json` 时自动回退一次性解析并通过 `onDelta` 补发整段；429/5xx 与 `URLError` 瞬断退避重试 3 次；**已输出增量后再断流不重试**，抛「流式输出中断（已保留前文）」；`WorkStore` 用 80ms/换行节流把增量刷进 `latestReport` / `retrospectiveText`，中断时保留已生成部分并提示 | 本地 mock 服务器 4/4 PASS：SSE（CRLF 行尾）拼接正确、非流式网关回退正确、500 重试后成功、401 带服务端 detail |
+
+mcp-server 同时随 `DingWeeklyCore` 改为 `platforms: [.macOS(.v14)]`（根包平台约束），本地目录布局统一为「工程根 = 仓库根」，`mcp-server/Package.swift` 用 `.package(path: "..")` 引用 `DingWeeklyCore`。
+
+仍留待后续（蓝图 P0/P1 剩余项）：GRDB+FTS5 存储、`modelcontextprotocol/swift-sdk`、拆分 `WorkStore`、Swift Testing 用例、`ArchiveService` 抽入 core、Pulse/Sparkle 等。

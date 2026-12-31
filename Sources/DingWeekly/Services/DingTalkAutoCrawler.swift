@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 import AppKit
 import ApplicationServices
@@ -23,6 +24,8 @@ let stoppedReason: String?
 /// M3：全自动寻窗、最近会话巡检、平滑滚屏与逐屏文本采集
 /// 采集策略：优先通过辅助功能树（AX）直接读取消息文本（毫秒级、零错字、无需截图与 OCR）；
 /// AX 读不到时自动回退 ScreenCaptureKit + Apple Vision 离线 OCR。
+/// 线程约定：全部状态（cancelled / 回调 / 窗口遍历）收口到主 actor，避免跨线程访问 AX/SCWindow。
+@MainActor
 final class DingTalkAutoCrawler {
 static let shared = DingTalkAutoCrawler()
 
@@ -86,13 +89,11 @@ app: app
 )
 total += count
 }
-await MainActor.run {
 self.onProgress?(CrawlerProgress(
 sessionIndex: targets.count, sessionTotal: targets.count,
 groupName: "", page: 0, messageCount: total,
 stoppedReason: self.cancelled ? "已手动中止" : nil
 ))
-}
 return total
 }
 
@@ -126,19 +127,18 @@ height: max(80, windowFrame.height - header)
 let currentApp = app ?? NSWorkspace.shared.runningApplications.first {
 ($0.bundleIdentifier?.lowercased() ?? "").contains("dingtalk")
 }
-let currentLayout = currentApp.map { self.layout(for: $0, settings: settings) }
+// 用与 ScreenCaptureKit 同一个窗口 frame 计算 AX 消息区，保证 AX 快通道与 OCR 裁切区对齐
+let currentLayout = currentApp.map { self.layout(for: $0, settings: settings, preferredWindowFrame: windowFrame) }
 
 for page in 1...maxPages {
 if cancelled { break }
 // 鼠标急停保护：用户移动鼠标超过 120px 即中止，避免抢光标（取不到事件源时不误判）
 if let startMouse, let nowMouse = CGEvent(source: nil)?.location,
 hypot(nowMouse.x - startMouse.x, nowMouse.y - startMouse.y) > 120 {
-await MainActor.run {
 self.onProgress?(CrawlerProgress(
 sessionIndex: sessionIndex, sessionTotal: sessionTotal, groupName: group,
 page: page, messageCount: collected, stoppedReason: "检测到鼠标操作，已自动让出控制权"
 ))
-}
 break
 }
 do {
@@ -175,37 +175,31 @@ let newCount = messages.reduce(0) { $0 + (seenHashes.insert($1.contentHash).inse
 if newCount > 0 {
 collected += messages.count
 unchangedPages = 0
-await MainActor.run { self.onMessages?(messages, group) }
+self.onMessages?(messages, group)
 } else {
 // 本屏解析出的消息全部是本会话已见过的（滚轮没生效/到顶回弹），累计熔断计数
 unchangedPages += 1
 }
 }
-await MainActor.run {
 self.onProgress?(CrawlerProgress(
 sessionIndex: sessionIndex, sessionTotal: sessionTotal, groupName: group,
 page: page, messageCount: collected, stoppedReason: nil
 ))
-}
 if result.hitLowerBoundary || result.items.isEmpty { break }
 if unchangedPages >= 3 {
-await MainActor.run {
 self.onProgress?(CrawlerProgress(
 sessionIndex: sessionIndex, sessionTotal: sessionTotal, groupName: group,
 page: page, messageCount: collected, stoppedReason: "连续 \(unchangedPages) 屏无新增内容，已提前结束"
 ))
-}
 break
 }
 scrollDingTalkChat(direction: settings.defaultDirection, in: windowFrame)
 try await Task.sleep(nanoseconds: 300_000_000)
 } catch {
-await MainActor.run {
 self.onProgress?(CrawlerProgress(
 sessionIndex: sessionIndex, sessionTotal: sessionTotal, groupName: group,
 page: page, messageCount: collected, stoppedReason: error.localizedDescription
 ))
-}
 break
 }
 }
@@ -250,16 +244,14 @@ return id.contains("dingtalk")
 
 /// 根据钉钉窗口推算会话栏 / 标题栏 / 消息区。
 /// 坐标系统一为「全局左上角原点」，与 AX / CGEvent / SCWindow.frame 保持一致，避免点击 y 轴翻转。
-func layout(for app: NSRunningApplication, settings: AppSettings) -> CrawlerLayout {
-let axApp = AXUIElementCreateApplication(app.processIdentifier)
-var windowsValue: CFTypeRef?
+/// - Parameter preferredWindowFrame: 传入时优先使用（例如 captureCurrentSession 里已拿到的 SCWindow.frame），
+///   使 AX 通道的消息区与 OCR 裁切区基于同一窗口，不再各用各的窗口坐标。
+func layout(for app: NSRunningApplication, settings: AppSettings, preferredWindowFrame: CGRect? = nil) -> CrawlerLayout {
 let frame: CGRect
-if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsValue) == .success,
-let axWindows = windowsValue as? [AXUIElement],
-let first = axWindows.first,
-let pos = axAttributePoint(first, kAXPositionAttribute),
-let size = axAttributeSize(first, kAXSizeAttribute) {
-frame = CGRect(x: pos.x, y: pos.y, width: size.width, height: size.height)
+if let preferredWindowFrame, preferredWindowFrame.width > 100, preferredWindowFrame.height > 100 {
+frame = preferredWindowFrame
+} else if let resolved = mainAXWindowFrame(for: app) {
+frame = resolved
 } else if let screen = NSScreen.main {
 frame = CGRect(x: 0, y: 0, width: screen.frame.width, height: screen.frame.height)
 } else {
@@ -275,6 +267,21 @@ x: frame.minX + sessionWidth, y: frame.minY + header,
 width: frame.width - sessionWidth, height: frame.height - header
 )
 return CrawlerLayout(windowFrame: frame, sessionRect: sessionRect, headerRect: headerRect, chatPaneRect: chatPaneRect)
+}
+
+/// 取面积最大的 AX 窗口 frame（避开隐藏辅助窗/小浮窗），坐标系为全局左上原点
+private func mainAXWindowFrame(for app: NSRunningApplication) -> CGRect? {
+let axApp = AXUIElementCreateApplication(app.processIdentifier)
+var windowsValue: CFTypeRef?
+guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsValue) == .success,
+let axWindows = windowsValue as? [AXUIElement] else { return nil }
+let frames = axWindows.compactMap { element -> CGRect? in
+guard let pos = axAttributePoint(element, kAXPositionAttribute),
+let size = axAttributeSize(element, kAXSizeAttribute),
+size.width > 100, size.height > 100 else { return nil }
+return CGRect(x: pos.x, y: pos.y, width: size.width, height: size.height)
+}
+return frames.max { $0.width * $0.height < $1.width * $1.height }
 }
 
 /// 巡检左侧会话栏内的会话标题（按 y 坐标排序，只取落在会话栏区域内的文本节点）

@@ -12,10 +12,11 @@ DingWeekly 的本地 MCP 服务（stdio）。不调用任何钉钉接口、不�
 ```bash
 cd mcp-server
 swift build -c release --disable-sandbox
-# 产物：.build/release/dingweekly-mcp
+# 产物：.build/release/dingweekly-mcp（可拷贝到 mcp-server/bin/ 方便固定路径引用）
 ```
 
-纯 Foundation，无第三方依赖，需要 macOS 13+ 与 Swift 5.9+（本机 Command Line Tools 即可）。
+纯 Foundation，无第三方依赖，需要 macOS 14+ 与 Swift 5.9+（本机 Command Line Tools 即可）。
+它依赖仓库根目录的 `DingWeeklyCore` 库（`Package.swift` 里的 `.package(path: "..")`），所以请在本仓库目录结构内构建，不要单独拷走 `mcp-server/` 文件夹。
 
 ## 启动参数 / 环境变量
 
@@ -100,7 +101,7 @@ python3 tests/smoke_test.py
 
 ```json
 "dingweekly": {
-  "command": "/Users/licheng/WorkBuddy/2026-12-31-00-07-58/mcp-server/bin/dingweekly-mcp",
+  "command": "/绝对路径/DingWeekly/mcp-server/bin/dingweekly-mcp",
   "args": [],
   "timeout": 60000
 }

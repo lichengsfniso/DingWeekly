@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 import Security
 
@@ -77,18 +78,9 @@ _ = SecItemDelete(query as CFDictionary)
 
 // MARK: - 脱敏
 
+/// 统一走 DingWeeklyCore.TextDesensitizer，App 与 mcp-server 规则一致
 func desensitize(_ text: String, settings: AppSettings) -> String {
-guard settings.enableDesensitize else { return text }
-var output = text
-let phoneRegex = try? NSRegularExpression(pattern: #"(?<!\d)1[3-9]\d{9}(?!\d)"#)
-let emailRegex = try? NSRegularExpression(pattern: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#)
-output = replaceMatches(in: output, regex: phoneRegex, with: "[手机号]")
-output = replaceMatches(in: output, regex: emailRegex, with: "[邮箱]")
-let words = MessageEvaluator.splitList(settings.sensitiveWords)
-for word in words where !word.isEmpty {
-output = output.replacingOccurrences(of: word, with: "[已脱敏]")
-}
-return output
+TextDesensitizer.desensitize(text, settings: settings)
 }
 
 /// 控制发送给模型的聊天记录体积：超长时优先保留得分高的消息，再恢复原始时间顺序
@@ -125,21 +117,14 @@ return item.element
 return body + "\n\n（注：本期聊天素材较多，已按相关性优先保留 \(kept.count)/\(lines.count) 条，其余省略。）"
 }
 
-private func replaceMatches(in text: String, regex: NSRegularExpression?, with replacement: String) -> String {
-guard let regex else { return text }
-let ns = text as NSString
-return regex.stringByReplacingMatches(
-in: text, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: replacement
-)
-}
-
 // MARK: - 周报与复盘
 
 func generateWeeklyReport(
 messages: [EvaluatedMessage],
 settings: AppSettings,
 style: ReportStyle,
-dateRange: String
+dateRange: String,
+onDelta: (@MainActor (String) -> Void)? = nil
 ) async throws -> String {
 let relevant = messages.filter(\.isRelevant)
 guard !relevant.isEmpty else { return "所选时间范围内没有可生成周报的相关消息。" }
@@ -163,13 +148,14 @@ let system = """
 4. 输出纯 Markdown，包含：本周完成、推进中、下周计划、风险与阻塞四个板块。
 """
 let user = "时间范围：\(dateRange)\n我的姓名：\(myNames.isEmpty ? "未设置" : myNames)\n\n聊天记录：\n\(payload)"
-return try await chat(system: system, user: user, settings: settings)
+return try await chat(system: system, user: user, settings: settings, onDelta: onDelta)
 }
 
 func generateRetrospective(
 weekFiles: [ArchivedWeekFile],
 scope: RetrospectiveScope,
-settings: AppSettings
+settings: AppSettings,
+onDelta: (@MainActor (String) -> Void)? = nil
 ) async throws -> String {
 guard !weekFiles.isEmpty else { return "没有找到可复盘的归档周报。" }
 let body = weekFiles.map { file in
@@ -181,7 +167,7 @@ let system = """
 \(scope.promptTemplate)
 输出纯 Markdown。
 """
-return try await chat(system: system, user: payload, settings: settings)
+return try await chat(system: system, user: payload, settings: settings, onDelta: onDelta)
 }
 
 // MARK: - OpenAI 兼容协议
@@ -215,7 +201,10 @@ if trimmed.hasSuffix("/chat/completions") { return URL(string: trimmed) }
 return URL(string: trimmed + "/chat/completions")
 }
 
-private func chat(system: String, user: String, settings: AppSettings) async throws -> String {
+private func chat(system: String, user: String, settings: AppSettings, onDelta: (@MainActor (String) -> Void)? = nil) async throws -> String {
+if let onDelta {
+return try await chatStreaming(system: system, user: user, settings: settings, onDelta: onDelta)
+}
 guard let apiKey = loadAPIKey(), !apiKey.isEmpty else { throw CloudAIServiceError.missingAPIKey }
 let endpoint = settings.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
 guard !endpoint.isEmpty else { throw CloudAIServiceError.emptyEndpoint }
@@ -263,6 +252,138 @@ lastTransient = e
 try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
 } catch is CancellationError {
 throw CancellationError()
+}
+}
+if let lastTransient { throw CloudAIServiceError.requestFailed("重试 3 次仍失败：\(lastTransient.localizedDescription)") }
+throw CloudAIServiceError.requestFailed("请求失败")
+}
+
+// MARK: - SSE 流式输出
+
+private struct StreamRequest: Encodable {
+let model: String
+let messages: [ChatRequest.ChatMessagePayload]
+let temperature: Double
+let stream: Bool
+}
+
+private struct StreamDelta: Decodable { let content: String? }
+private struct StreamFullMessage: Decodable { let content: String? }
+private struct StreamChoice: Decodable {
+let delta: StreamDelta?
+let message: StreamFullMessage?
+}
+private struct StreamErrorBody: Decodable { let message: String? }
+private struct StreamChunk: Decodable {
+let choices: [StreamChoice]?
+let error: StreamErrorBody?
+}
+
+/// 流式对话：逐段回调增量文本；网关忽略 stream 参数（返回普通 JSON）时自动一次性解析
+private func chatStreaming(
+system: String,
+user: String,
+settings: AppSettings,
+onDelta: @escaping @MainActor (String) -> Void
+) async throws -> String {
+guard let apiKey = loadAPIKey(), !apiKey.isEmpty else { throw CloudAIServiceError.missingAPIKey }
+let endpoint = settings.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !endpoint.isEmpty else { throw CloudAIServiceError.emptyEndpoint }
+guard let url = resolveChatEndpoint(endpoint) else { throw CloudAIServiceError.requestFailed("接口地址格式不正确") }
+let body = StreamRequest(
+model: settings.apiModel,
+messages: [
+.init(role: "system", content: system),
+.init(role: "user", content: user),
+],
+temperature: 0.3,
+stream: true
+)
+let encoded = try JSONEncoder().encode(body)
+let retryableStatus: Set<Int> = [429, 500, 502, 503, 504]
+var lastTransient: Error?
+var accumulated = ""
+
+for attempt in 0...2 {
+try Task.checkCancellation()
+var request = URLRequest(url: url)
+request.httpMethod = "POST"
+request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+request.timeoutInterval = 180
+request.httpBody = encoded
+do {
+let (bytes, response) = try await URLSession.shared.bytes(for: request)
+guard let http = response as? HTTPURLResponse else {
+throw CloudAIServiceError.requestFailed("响应格式异常")
+}
+if !(200..<300).contains(http.statusCode) {
+var data = Data()
+for try await byte in bytes {
+data.append(byte)
+if data.count > 64 * 1024 { break }
+}
+let detail = (try? JSONDecoder().decode(APIErrorResponse.self, from: data))?.error?.message
+?? String(data: data, encoding: .utf8)?.prefix(300).description
+?? "HTTP \(http.statusCode)"
+let error = CloudAIServiceError.requestFailed("HTTP \(http.statusCode)：\(detail)")
+if retryableStatus.contains(http.statusCode), attempt < 2 {
+lastTransient = error
+try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+continue
+}
+throw error
+}
+let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+if !contentType.contains("text/event-stream") {
+// 该网关不支持流式：按普通 JSON 一次解析，并通过 onDelta 一次性补发
+var data = Data()
+for try await byte in bytes { data.append(byte) }
+let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
+guard let content = decoded.choices.first?.message.content, !content.isEmpty else {
+throw CloudAIServiceError.emptyContent
+}
+let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+await onDelta(trimmed)
+return trimmed
+}
+accumulated = ""
+var streamErrorMessage: String?
+for try await line in bytes.lines {
+try Task.checkCancellation()
+guard line.hasPrefix("data:") else { continue }
+let payload = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+if payload.isEmpty { continue }
+if payload == "[DONE]" { break }
+guard let chunkData = payload.data(using: .utf8),
+let chunk = try? JSONDecoder().decode(StreamChunk.self, from: chunkData) else { continue }
+if let message = chunk.error?.message {
+streamErrorMessage = message
+break
+}
+let piece = chunk.choices?.first?.delta?.content
+?? chunk.choices?.first?.message?.content
+?? ""
+if !piece.isEmpty {
+accumulated += piece
+await onDelta(piece)
+}
+}
+if let streamErrorMessage { throw CloudAIServiceError.requestFailed(streamErrorMessage) }
+let text = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !text.isEmpty else { throw CloudAIServiceError.emptyContent }
+return text
+} catch is CancellationError {
+throw CancellationError()
+} catch let error as CloudAIServiceError {
+throw error
+} catch let e as URLError where !accumulated.isEmpty {
+// 已经向界面输出过增量内容：中断时不再重试，避免把已生成的部分重复拼一遍
+throw CloudAIServiceError.requestFailed("流式输出中断：\(e.localizedDescription)（已保留前文）")
+} catch let e as URLError where attempt < 2 && [.timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed].contains(e.code) {
+lastTransient = e
+try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
 }
 }
 if let lastTransient { throw CloudAIServiceError.requestFailed("重试 3 次仍失败：\(lastTransient.localizedDescription)") }

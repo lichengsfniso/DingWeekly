@@ -1,3 +1,4 @@
+import DingWeeklyCore
 import Foundation
 
 /// 采集时间窗口：start 含，end 不含
